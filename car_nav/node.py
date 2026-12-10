@@ -1,0 +1,738 @@
+"""Ghép bộ điều hướng AUTO với ROS 2 và giao diện Qt."""
+
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+import csv
+from dataclasses import dataclass
+import json
+import math
+from secrets import token_hex
+from threading import Thread
+from time import monotonic
+
+import rclpy
+from geometry_msgs.msg import PoseWithCovarianceStamped
+from nav_msgs.msg import OccupancyGrid, Path as RosPath
+from rclpy.context import Context
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from .planner.clearance import body_limits, footprint_cell_gap, point_body_gap, wrap
+from .localization import Localization
+from .route_preview import PendingPlan, RoutePreview
+from .safety import ObstacleStop, SafetyChecks
+from .settings import (
+    ARRIVAL_M,
+    BRAKE_LEAD_M,
+    CONTINUOUS_COAST,
+    CONTINUOUS_HANDOFF,
+    CONTINUOUS_START,
+    FORWARD_APPROACH_PWM,
+    FORWARD_COAST_S,
+    FORWARD_PWM,
+    FRONT_M,
+    HEADING_CONFIG,
+    HEADING_CORRECTION,
+    HEADING_LIMIT,
+    LEFT_M,
+    MAX_CROSS_TRACK_M,
+    MAX_HEADING_CORRECTIONS,
+    MAX_REPLANS,
+    MIN_PROGRESS_BETWEEN_CORRECTIONS_M,
+    NARROW_MARGIN_M,
+    NARROW_PWM,
+    NARROW_TURN_TOL,
+    PIVOT_PWM,
+    PIVOT_TRIM_PWM,
+    POSE_POLL_S,
+    POSE_STALE_S,
+    REAR_M,
+    REPLAN_COOLDOWN_S,
+    REPLAN_MIN_PROGRESS_M,
+    REPLAN_WAIT_S,
+    RIGHT_M,
+    TURN_MAP_TOL,
+    TURN_MAX_SAMPLE_AGE_S,
+    TURN_MAX_TRIMS,
+    TURN_TOL,
+    WORKSPACE,
+)
+
+
+MAP_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+
+# Giữ các cột telemetry cũ ở nguyên vị trí. Các cột dừng để trống ở mẫu thường.
+TELEMETRY_COLUMNS = (
+    'elapsed_s', 'segment', 'phase', 'x_m', 'y_m', 'map_yaw_deg',
+    'target_heading_deg', 'imu_yaw_deg', 'encoder_left_ticks', 'encoder_right_ticks',
+    'pwm_left_pct', 'pwm_right_pct', 'heading_hold', 'cross_track_m', 'turn_error_deg',
+    'imu_rate_deg_s', 'trim_pwm_pct', 'trim_pulse_ms', 'trim_improvement_deg', 'imu_telemetry_age_s',
+)
+
+STOP_COLUMNS = (
+    'stop_source', 'stop_reason', 'stop_cell_x_m', 'stop_cell_y_m', 'stop_cell_kind',
+    'stop_lidar_range_m', 'body_gap_m', 'static_footprint_gap_m',
+    'forecast_gap_without_turn_padding_m', 'forecast_footprint_gap_m',
+    'forward_distance_m', 'brake_estimate_m', 'forward_probe_m', 'pose_age_s',
+    'rotation_lookahead_deg', 'rotation_sample_offset_deg', 'rotation_sample_padding_m',
+)
+
+
+REPLAN_COLUMNS = ('replan_attempt', 'replan_event', 'replan_detail')
+
+
+@dataclass
+class Recovery:
+    goal: tuple
+    stop: ObstacleStop
+    stationary_at: float | None = None
+    stationary_ticks: tuple | None = None
+    request: PendingPlan | None = None
+
+
+class AutoNavigation(Localization, RoutePreview, SafetyChecks, Node):
+    def __init__(self, send, report, draw_map, draw_pose, draw_route, draw_plan_error=None):
+        # Dock dùng tọa độ hệ map. Chỉ bật gửi tự động khi xe thực sự khởi động ở dock.
+        try:
+            config = json.loads((WORKSPACE / 'config/navigation' / 'localization_config.json').read_text(encoding='utf-8'))
+            self.dock = tuple(float(config['dock'][key]) for key in ('x_m', 'y_m', 'yaw_deg'))
+            self.initial_xy_sigma = float(config['initialpose_sigma_xy_m'])
+            self.initial_yaw_sigma = math.radians(float(config['initialpose_sigma_yaw_deg']))
+            self.dock_pending = config['auto_initialpose_on_start']
+            self.max_auto_tick_gap = float(config.get('max_auto_tick_gap_s', 0.50))
+            if not 0.0 < self.max_auto_tick_gap <= 0.50:
+                raise ValueError('max_auto_tick_gap_s phải lớn hơn 0 và tối đa 0.50 giây.')
+            if (not isinstance(self.dock_pending, bool)
+                    or not all(map(math.isfinite, (*self.dock, self.initial_xy_sigma, self.initial_yaw_sigma)))
+                    or min(self.initial_xy_sigma, self.initial_yaw_sigma) <= 0):
+                raise ValueError('Tọa độ dock hoặc độ bất định không hợp lệ.')
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(f'Kiểm tra localization_config.json: {exc}') from exc
+
+        context = Context()
+        rclpy.init(args=[], context=context, signal_handler_options=SignalHandlerOptions.NO)
+        super().__init__('qt_auto_navigation', context=context)
+        self.send, self.report = send, report
+        self.draw_map, self.draw_pose, self.draw_route = draw_map, draw_pose, draw_route
+        self.draw_plan_error = draw_plan_error
+        self.plan_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='route_planner')
+        self.pending_plan = None
+        self.preview_wait_until = None
+        self.ros_executor = SingleThreadedExecutor(context=context)  # Qt gọi tick() để chạy executor từng nhịp.
+        self.ros_executor.add_node(self)
+        self.tf = Buffer()
+        self.create_subscription(OccupancyGrid, '/map', self.on_map, MAP_QOS)
+        self.path_pub = self.create_publisher(RosPath, '/car/orthogonal_path', MAP_QOS)
+        self.initial_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
+
+        self.grid = self.map_key = self.scan = None
+        self.pose = None
+        self.pose_stamp = None
+        self.pose_age = 0.0
+        self.pose_velocity = (0.0, 0.0)
+        self.samples = {}
+        self.imu_mqtt_received_at = None
+        self.imu_rate = 0.0
+        self.route = []
+        self.token = None
+        self.recovery = None
+        self.replan_count = 0
+        self.last_replan_position = None
+        self.last_motion = None
+        self.log_file = self.writer = None
+        self.next_update = 0.0
+        self.next_pose_poll = 0.0
+        self.last_slam_pose = None
+        self.reset_requested_at = None
+        self.last_tick_at = None
+
+        # Nhận dữ liệu định vị cả khi Qt đang bận vẽ qua X11. Các callback
+        # này chỉ cập nhật TF và mẫu ROS, thao tác GUI vẫn nằm trên luồng Qt.
+        self.localization_node = Node('qt_auto_localization_input', context=context)
+        self.listener = TransformListener(self.tf, self.localization_node)
+        self.localization_node.create_subscription(
+            LaserScan, '/scan_live', self.on_scan, qos_profile_sensor_data)
+        self.localization_node.create_subscription(
+            PoseWithCovarianceStamped, '/pose', self.on_slam_pose, 5)
+        self.localization_executor = SingleThreadedExecutor(context=context)
+        self.localization_executor.add_node(self.localization_node)
+        self.localization_thread = Thread(target=self.localization_executor.spin, name='ros-localization')
+        self.localization_thread.start()
+
+    def start(self):
+        if self.token is not None:
+            return
+        if len(self.route) < 2:
+            raise ValueError('Hãy xem tuyến trước khi chạy.')
+        self.inputs(verify_localization=True)
+        route = self.validate_preview(self.route)
+        if any(self.samples['pwm'][0][:2]):
+            raise ValueError('Đợi PWM hai bánh về 0 trước khi chạy AUTO.')
+
+        self.publish_route(route)
+        self.segment = 1
+        self.phase = 'arming'
+        self.phase_since = self.last_send = monotonic()
+        self.previous_pose = self.pose
+        filename = WORKSPACE / 'log' / f'auto_orthogonal_{token_hex(6)}.csv'
+        filename.parent.mkdir(exist_ok=True)
+        self.log_file = filename.open('x', newline='', encoding='utf-8', buffering=1)
+        self.writer = csv.writer(self.log_file)
+        self.writer.writerow((*TELEMETRY_COLUMNS, *STOP_COLUMNS, *REPLAN_COLUMNS))
+        self.run_since = self.phase_since
+        self.target_heading = None
+        self.max_cross_track = 0.0
+        self.replan_count = 0
+        self.last_replan_position = None
+        self.last_motion = None
+        self.token = token_hex(8)
+        if not self.transmit('ARM', qos=1):  # Yêu cầu Pi xác nhận phiên đã sẵn sàng.
+            self.abort('MQTT không gửi được yêu cầu chạy AUTO.')
+            return
+        self.report(f'Đang chờ Pi xác nhận AUTO. Log {filename.name}')
+
+    def transmit(self, action, qos=0):
+        return self.send(f'TEST,{self.token},{action}', qos)
+
+    def bridge_reply(self, payload):
+        if self.token is None:
+            return
+        prefix = f'TEST,{self.token},'.encode('ascii')
+        if not payload.startswith(prefix):
+            return
+        state = payload[len(prefix):]
+        if state == b'ARMED' and self.phase == 'arming':
+            self.brake('segment')  # Đợi xe đứng yên trước khi vào đoạn đầu.
+        elif state.startswith(b'REJECTED,'):
+            reason = self.rejection_message(state.split(b',')[1:])
+            if reason is not None:
+                self.abort(reason)
+        elif state == b'REJECTED':
+            if self.phase == 'arming':
+                reason = 'Pi từ chối mở phiên AUTO. Kiểm tra cờ --allow-auto và phản hồi PIV? của STM32.'
+            elif self.last_motion is not None:
+                direction, pwm = self.last_motion
+                motion = {1: 'tiến', 5: 'quay trái tại chỗ', 6: 'quay phải tại chỗ'}.get(direction, 'di chuyển')
+                reason = f'Phiên AUTO bị từ chối khi {motion} ở PWM {pwm}%. Đã yêu cầu dừng.'
+            else:
+                reason = 'Pi hoặc STM32 từ chối phiên AUTO sau khi đã xác nhận. Đã yêu cầu dừng.'
+            self.abort(reason)
+        elif state == b'CANCELLED':
+            self.abort('Pi đã dừng phiên AUTO.')
+
+    @staticmethod
+    def rejection_message(fields):
+        if not fields:
+            return None
+        setup = {
+            b'AUTO_DISABLED': 'Bridge chưa bật --allow-auto.',
+            b'AUTO_BUSY': 'Bridge đang xử lý phiên hoặc lệnh khác.',
+            b'PIVOT_UNSUPPORTED': 'STM32 chưa trả ACK,PIVOT cho PIV?.',
+        }
+        if len(fields) == 1 and fields[0] in setup:
+            return f'Pi từ chối mở AUTO · {setup[fields[0]]}'
+        if len(fields) not in (4, 7) or fields[0] != b'DRIVE':
+            return None
+        try:
+            _, direction, pwm, code, *snapshot = (field.decode('ascii') for field in fields)
+            int(direction)
+            int(pwm)
+            if snapshot:
+                left, right, gap = map(int, snapshot)
+        except (ValueError, UnicodeError):
+            return None
+        message = f'STM32 từ chối DRIVE,{direction},{pwm} · {code}.'
+        encoder_side = {'ENCODER_LEFT': 'trái', 'ENCODER_RIGHT': 'phải', 'ENCODER_BOTH': 'cả hai'}
+        if code in encoder_side and snapshot:
+            message += (f' Encoder {encoder_side} không hợp lệ. Tick theo chiều lệnh '
+                        f'L={left}, R={right}, cách mẫu hợp lệ {gap} ms.')
+        if code == 'LEGACY_ERR':
+            message += ' Firmware trả ERR chung.'
+        return message
+
+    def abort(self, reason=None, *, detail=''):
+        active = self.token is not None
+        if active:
+            self.transmit('END', qos=1)  # Báo bridge kết thúc phiên trước khi tính và ghi chẩn đoán.
+            self.token = None
+        recovery, self.recovery = self.recovery, None
+        if recovery is not None and recovery.request is not None:
+            recovery.request.cancel.set()
+            recovery.request.future.cancel()
+        message = (str(reason) + detail) if reason else None
+        if self.log_file is not None:
+            try:
+                if active and isinstance(reason, ObstacleStop):
+                    message += self.write_obstacle_stop(reason)
+                if recovery is not None:
+                    self.write_replan_event('stopped', message or 'Kết thúc phiên.')
+            except (OSError, csv.Error) as exc:
+                message = (message or 'Đã dừng AUTO.') + f' Lỗi ghi CSV chẩn đoán: {exc}'
+            finally:
+                try:
+                    self.log_file.close()
+                finally:
+                    self.log_file = self.writer = None
+        if recovery is not None:
+            self.publish_route([])
+        if message:
+            if active:
+                self.get_logger().info(f'AUTO kết thúc · {message}')
+            self.report(message)
+
+    def write_obstacle_stop(self, stop, *, snapshot=None):
+        position, heading = self.pose[:2], self.pose[2]
+        sample_heading = heading + stop.rotation_offset
+        static_bounds = body_limits()
+        front, rear, left, right = static_bounds
+        forward_bounds = (front + stop.forward_distance, rear, left, right)
+        margin = stop.rotation_padding
+        forecast_bounds = tuple(side + margin for side in forward_bounds)
+        body = static = without_turn_margin = forecast = None
+        cx = cy = None
+        if stop.source == 'map' and stop.contact is not None:
+            cx, cy = stop.contact
+            resolution = self.grid.resolution
+            body = footprint_cell_gap(position, heading, (FRONT_M, REAR_M, LEFT_M, RIGHT_M),
+                                      stop.contact, resolution)
+            static = footprint_cell_gap(position, heading, static_bounds, stop.contact, resolution)
+            without_turn_margin = footprint_cell_gap(position, sample_heading, forward_bounds,
+                                                     stop.contact, resolution)
+            forecast = footprint_cell_gap(position, sample_heading, forecast_bounds, stop.contact, resolution)
+        elif stop.source == 'lidar':
+            x, y = stop.contact
+            c, s = math.cos(stop.rotation_offset), math.sin(stop.rotation_offset)
+            sample_point = (x*c + y*s, -x*s + y*c)
+            body = point_body_gap((x, y), (FRONT_M, REAR_M, LEFT_M, RIGHT_M))
+            static = point_body_gap((x, y), static_bounds)
+            without_turn_margin = point_body_gap(sample_point, forward_bounds)
+            forecast = point_body_gap(sample_point, forecast_bounds)
+        sweep_deg = math.degrees(stop.rotation_lookahead)
+        sample_deg = math.degrees(stop.rotation_offset)
+        telemetry = snapshot if snapshot is not None else self.telemetry_row(monotonic())
+        self.writer.writerow((*telemetry, stop.source, str(stop), cx, cy, stop.kind,
+                              stop.laser_range, body, static, without_turn_margin, forecast,
+                              stop.forward_distance, stop.brake_estimate, stop.forward_probe,
+                              self.pose_age, sweep_deg, sample_deg, margin,
+                              self.replan_count, 'obstacle', ''))
+        summary = '' if body is None else (
+            f' Hở thân {body*100:.1f} cm · có đệm {static*100:.1f} cm · sau dự báo {forecast*100:.1f} cm.')
+        return (summary + f' Dò tiến {stop.forward_distance*100:.1f} cm '
+                f'(phanh {stop.brake_estimate*100:.1f} cm, dò tối thiểu {stop.forward_probe*100:.1f} cm)'
+                f' · xoay dự báo {sweep_deg:+.1f}°, mẫu chặn {sample_deg:+.1f}°, đệm thêm {margin*100:.1f} cm.')
+
+    def write_replan_event(self, event, detail):
+        now = monotonic()
+        if self.pose is None or any(key not in self.samples for key in ('encoder', 'pwm', 'imu')):
+            # Hàng kết thúc vẫn có lý do nếu định vị hoặc telemetry đã mất.
+            row = (round(now-self.run_since, 3), self.segment, self.phase, *(None,) * (len(TELEMETRY_COLUMNS)-3))
+        else:
+            row = self.telemetry_row(now)
+        self.writer.writerow((*row, *(None,) * len(STOP_COLUMNS), self.replan_count, event, detail))
+
+    def start_recovery(self, stop):
+        if self.phase == 'arming' or self.recovery is not None or len(self.route) < 2:
+            self.abort(stop)
+            return
+        if self.replan_count >= MAX_REPLANS:
+            self.abort(stop, detail=f' Đã hết {MAX_REPLANS} lượt replan cho đích này.')
+            self.publish_route([])
+            return
+        snapshot = self.telemetry_row(monotonic())
+        self.brake('replan')  # Dùng STOP hiện có và giữ phiên bằng lệnh 0 trong lúc chờ.
+        self.recovery = Recovery(self.route[-1], stop)
+        detail = self.write_obstacle_stop(stop, snapshot=snapshot)
+        cause = str(stop).replace(' Đã dừng AUTO.', '')
+        self.report(f'{cause} Đang phanh trước khi replan.{detail}')
+
+    def recovery_position(self):
+        # Xác nhận có dịch chuyển cả trên map lẫn odom, tránh đếm nhảy pose là tiến độ.
+        try:
+            transform = self.tf.lookup_transform('odom', 'base_link', Time())
+        except TransformException as exc:
+            raise ValueError('Thiếu odom khi replan. Đã dừng AUTO.') from exc
+        stamp = Time.from_msg(transform.header.stamp).nanoseconds
+        now = self.get_clock().now().nanoseconds
+        if stamp <= 0 or abs(now-stamp)/1e9 > POSE_STALE_S:
+            raise ValueError('Odom quá cũ khi replan. Đã dừng AUTO.')
+        p = transform.transform.translation
+        if not all(map(math.isfinite, (p.x, p.y))):
+            raise ValueError('Odom không hợp lệ khi replan. Đã dừng AUTO.')
+        return self.pose[:2], (p.x, p.y)
+
+    def recover(self, now):
+        recovery = self.recovery
+        self.check_telemetry()
+        self.scan_in_base()  # Mất scan trong lúc chờ cũng hủy phiên.
+        ticks, encoder_stamp = self.samples['encoder']
+        if recovery.stationary_at is None:
+            if not self.wait_still(now) or encoder_stamp <= self.phase_since:
+                return
+            recovery.stationary_at = now
+            recovery.stationary_ticks = ticks
+            self.write_replan_event('stationary', 'PWM đã về 0, encoder xác nhận xe đứng yên.')
+        else:
+            self.drive(0, 1)
+            if any(self.samples['pwm'][0][:2]) or max(
+                    abs(a-b) for a, b in zip(ticks, recovery.stationary_ticks)) > 3:
+                raise ValueError('Xe dịch chuyển khi đang chờ replan. Đã dừng AUTO.')
+
+        if now - recovery.stationary_at < REPLAN_COOLDOWN_S:
+            return
+        if (recovery.stop.source == 'lidar' and recovery.request is None
+                and now-recovery.stationary_at >= REPLAN_WAIT_S):
+            raise ValueError('Hết thời gian chờ LiDAR xác nhận đường trống. Đã dừng AUTO.')
+        if self.scan[1] <= recovery.stationary_at:
+            return
+        if recovery.stop.source == 'lidar':
+            try:
+                self.scan_clear(recovery.stop.rotation_lookahead, recovery.stop.forward_distance)
+            except ObstacleStop as exc:
+                if recovery.request is not None:
+                    raise ValueError('Vật cản LiDAR còn trong vùng dự báo. Đã dừng AUTO.') from exc
+                return
+
+        request = recovery.request
+        if request is None:
+            position = self.recovery_position()
+            if (self.last_replan_position is not None
+                    and min(math.dist(a,b) for a,b in zip(position,self.last_replan_position)) < REPLAN_MIN_PROGRESS_M):
+                raise ValueError(f'Xe chưa tiến thêm {REPLAN_MIN_PROGRESS_M:.2f} m từ lần replan trước. Đã dừng AUTO.')
+            recovery.request = self.submit_plan(recovery.goal)
+            self.replan_count += 1
+            label = f'Replan lần {self.replan_count}/{MAX_REPLANS}'
+            self.write_replan_event('planning', label)
+            self.report(f'{label} · Xe đứng yên, đang tính tuyến…')
+            return
+        if not request.future.done():
+            return
+        if request.grid is not self.grid:
+            raise ValueError('Map đã đổi trong lúc replan. Đã dừng AUTO.')
+        try:
+            plan = request.future.result()
+        except CancelledError as exc:
+            raise ValueError('Đã hủy replan. Xe dừng.') from exc
+        except Exception as exc:
+            raise ValueError(f'Replan lần {self.replan_count}/{MAX_REPLANS} thất bại · {exc}') from exc
+        route = self.validate_preview(plan.points)
+        self.inputs(verify_localization=True)  # Kiểm tra lại dữ liệu mới và thân xe trước khi kết thúc chế độ chờ.
+        if len(route) == 1:
+            self.abort('Xe đã ở gần đích sau khi phanh.')
+            return
+        self.last_replan_position = self.recovery_position()
+        self.segment = 1
+        self.previous_pose = self.pose
+        self.publish_route(route)
+        gaps = (self.grid.segment_clearance(*route[:2]), *plan.clearances[1:])
+        self.report(f'Replan lần {self.replan_count}/{MAX_REPLANS} · Tuyến mới đủ hở.')
+        self.begin_segment()
+        if self.token is not None:
+            self.write_replan_event('resume', f'Hở tối thiểu {min(gaps)*100:.1f} cm.')
+            self.recovery = None  # Lượt điều khiển sau vẫn phải qua inputs() trước khi phát chuyển động.
+
+    def close(self):
+        self.abort()
+        self.cancel_plan()
+        self.plan_executor.shutdown(wait=False, cancel_futures=True)
+        self.localization_executor.shutdown()
+        self.localization_thread.join()
+        self.localization_node.destroy_node()
+        self.ros_executor.shutdown()
+        self.destroy_node()
+        rclpy.try_shutdown(context=self.context)
+
+    def drive(self, direction, pwm):
+        now = monotonic()
+        if direction and self.last_tick_at is not None:
+            self.check_control_gap(now - self.last_tick_at)
+        if now - self.last_send >= 0.09:  # Giới hạn tần suất gửi lệnh AUTO.
+            if not self.transmit(f'DRIVE,{direction},{pwm}'):
+                raise ValueError('Mất đường gửi lệnh AUTO qua MQTT.')
+            if direction:
+                self.last_motion = (direction, pwm)
+            self.last_send = monotonic()
+
+    def brake(self, next_step):
+        self.phase, self.phase_since = 'braking', monotonic()
+        self.after_brake = next_step  # Ghi nhớ pha tiếp theo sau khi xe đứng yên.
+        self.still_since = self.phase_since
+        self.brake_ticks = self.samples['encoder'][0]
+        self.last_send = -math.inf
+        self.drive(0, 1)
+
+    def begin_segment(self):
+        while self.segment < len(self.route):
+            a, b = self.route[self.segment - 1:self.segment + 1]
+            length = math.dist(a, b)
+            if length >= BRAKE_LEAD_M:
+                self.length = length
+                self.axis = ((b[0] - a[0]) / length, (b[1] - a[1]) / length)
+                self.target_heading = math.atan2(self.axis[1], self.axis[0])
+                self.narrow = not self.grid.body_segment_clear(a, b, NARROW_MARGIN_M)
+                self.segment_started = None
+                self.heading_corrections = 0
+                self.last_correction_along = -math.inf
+                self.report(f'Đoạn {self.segment}/{len(self.route) - 1} · Căn hướng.')
+                self.start_alignment(monotonic())
+                return
+            self.segment += 1
+        error = math.dist(self.pose[:2], self.route[-1])
+        if error > ARRIVAL_M:
+            self.abort(f'Dừng ngoài dung sai đích · Còn cách {error:.3f} m.')
+        else:
+            self.abort(f'Đã đến đích theo TF · Lệch đích {error:.3f} m · Lệch ngang lớn nhất {self.max_cross_track:.3f} m.')
+
+    def start_alignment(self, now):
+        self.alignment_tolerance = NARROW_TURN_TOL if self.narrow else TURN_TOL
+        # Lấy góc map khi đứng yên làm gốc thay đổi góc MPU cho lần căn này.
+        self.turn_offset = wrap(self.pose[2] - math.radians(self.samples['imu'][0]))
+        self.turn_attempts = 0
+        self.trim_no_gain = 0
+        self.trim_error = self.trim_deadline = None
+        error = self.turn_error()
+        if abs(error) <= CONTINUOUS_START:
+            self.align_or_drive(now, error)
+        else:
+            self.phase, self.phase_since = 'turn', now
+            self.turn_direction = 5 if error > 0 else 6
+
+    def recenter_segment(self, now):
+        current = self.pose[:2]
+        waypoint = self.route[self.segment]
+        if math.dist(current, waypoint) <= ARRIVAL_M:
+            self.segment += 1
+            self.begin_segment()
+            return
+        # Kiểm tra đoạn nối từ pose thực sau khi phanh, cả góc xoay và các điểm sau đó.
+        remaining = [current, *self.route[self.segment:]]
+        if not (self.grid.path_clear(remaining, self.pose[2]) and self.grid.has_route_clearance(remaining)):
+            raise ValueError('Đường quay lại tuyến chưa đủ khoảng hở. Đã dừng AUTO.')
+        self.target_heading = math.atan2(waypoint[1] - current[1], waypoint[0] - current[0])
+        self.narrow = self.narrow or not self.grid.body_segment_clear(current, waypoint, NARROW_MARGIN_M)
+        self.start_alignment(now)
+
+    def wait_still(self, now):
+        self.drive(0, 1)
+        ticks, encoder_stamp = self.samples['encoder']
+        pwm, pwm_stamp = self.samples['pwm']
+        turn_samples_old = (self.after_brake == 'straight'
+                            and min(encoder_stamp, self.samples['imu'][1]) < self.phase_since)
+        if turn_samples_old or any(pwm[:2]) or pwm_stamp < self.phase_since or max(
+                abs(a - b) for a, b in zip(ticks, self.brake_ticks)) > 3:
+            self.still_since, self.brake_ticks = now, ticks
+        if now - self.phase_since > 2.5:
+            raise ValueError('Xe chưa dừng hẳn sau lệnh dừng.')
+        return now - self.still_since >= 0.35
+
+    def finish_brake(self, now, imu_error, trim_gain_deg):
+        if self.after_brake == 'straight':
+            self.align_or_drive(now, imu_error, trim_gain_deg)
+        elif self.after_brake == 'segment':
+            self.begin_segment()
+        elif self.after_brake == 'recenter':
+            self.recenter_segment(now)
+        else:
+            error = math.dist(self.pose[:2], self.route[self.segment])
+            if error > ARRIVAL_M:
+                raise ValueError(f'Lệch điểm cuối đoạn {self.segment} {error:.3f} m.')
+            self.segment += 1
+            self.begin_segment()
+
+    def turn_error(self):
+        imu, received = self.samples['imu']
+        if monotonic() - received > TURN_MAX_SAMPLE_AGE_S:
+            raise ValueError('Mẫu MPU đến trễ trong lúc căn hướng.')
+        return wrap(self.target_heading - self.turn_offset - math.radians(imu))
+
+    def align_or_drive(self, now, imu_error, trim_gain_deg=None):
+        # Sau khi dừng, dùng góc map mới để quyết định căn tiếp hay chạy thẳng.
+        error = wrap(self.target_heading - self.pose[2])
+        if abs(wrap(error - imu_error)) > TURN_MAP_TOL:
+            raise ValueError(f'Góc sau khi dừng lệch {math.degrees(error):+.1f}° trên map, '
+                             f'{math.degrees(imu_error):+.1f}° theo MPU. Hãy kiểm tra định vị.')
+        if trim_gain_deg is not None:
+            minimum = HEADING_CONFIG['TRIM_MIN_GAIN_DEG']
+            self.trim_no_gain = self.trim_no_gain + 1 if trim_gain_deg < minimum else 0
+            if self.trim_no_gain >= HEADING_CONFIG['TRIM_NO_GAIN_LIMIT']:
+                raise ValueError(f'{self.trim_no_gain} xung liên tiếp cải thiện dưới {minimum:g}° '
+                                 f'theo MPU. Còn lệch {math.degrees(error):+.1f}° trên map. Đã dừng AUTO.')
+
+        remaining = abs(error)
+        if remaining <= self.alignment_tolerance:
+            self.phase, self.phase_since = 'straight', now
+            if self.segment_started is None:
+                self.segment_started = now
+            self.report(f'Đoạn {self.segment}/{len(self.route) - 1} · Chạy thẳng.')
+            return
+
+        if self.turn_attempts >= TURN_MAX_TRIMS:
+            raise ValueError(f'Căn hướng đã hết {self.turn_attempts}/{TURN_MAX_TRIMS} nhịp bù. '
+                             f'Còn lệch {math.degrees(error):+.1f}° trên map, '
+                             f'dung sai ±{math.degrees(self.alignment_tolerance):g}°. Đã dừng AUTO.')
+        if remaining > CONTINUOUS_START:
+            raise ValueError(f'Sau khi phanh, góc trên map còn lệch {math.degrees(error):+.1f}°, '
+                             f'vượt giới hạn bù {math.degrees(CONTINUOUS_START):g}°. Đã dừng AUTO.')
+        if self.trim_error is not None:
+            improvement = abs(self.trim_error) - remaining
+            if improvement < -math.radians(2) or (self.trim_error * error < 0 and improvement < math.radians(1)):
+                raise ValueError(f'Sai số căn hướng còn {math.degrees(error):+.1f}° sau khi bù. Đã dừng AUTO.')
+
+        # Đồng bộ gốc MPU tại vị trí đứng yên cho nhịp quay kế tiếp.
+        self.turn_offset = wrap(self.pose[2] - math.radians(self.samples['imu'][0]))
+        self.turn_attempts += 1
+        self.trim_error = error
+        self.trim_pulse_ms = min(HEADING_CONFIG['TRIM_MAX_MS'], max(
+            HEADING_CONFIG['TRIM_MIN_MS'], math.degrees(remaining) / HEADING_CONFIG['GAIN_DEG_PER_MS']))
+        self.turn_direction = 5 if error > 0 else 6
+        self.trim_deadline = None
+        self.phase, self.phase_since = 'turn_trim', now
+        self.last_send = -math.inf
+
+    def track_turn(self, now, error):
+        if self.phase == 'turn_trim':
+            if self.trim_deadline is not None and now >= self.trim_deadline:
+                self.brake('straight')
+            else:
+                self.drive(self.turn_direction, PIVOT_TRIM_PWM)
+                if self.trim_deadline is None:
+                    self.trim_deadline = self.last_send + self.trim_pulse_ms / 1000.0
+            return
+
+        direction_sign = 1 if self.turn_direction == 5 else -1
+        imu_age = max(0.0, now - self.samples['imu'][1])
+        signed_rate = direction_sign * self.imu_rate
+        elapsed = now - self.phase_since
+        if elapsed > 0.4 and signed_rate < -math.radians(12):
+            raise ValueError('Xe quay ngược với chiều lệnh. Đã dừng AUTO.')
+        closing_rate = max(0.0, signed_rate)
+        # Bù góc trượt đã đo. Tốc độ MPU chỉ bù phần góc đã đi trong lúc chờ mẫu.
+        travel_before_stop = min(CONTINUOUS_START, CONTINUOUS_COAST + closing_rate * imu_age)
+        remaining = direction_sign * error - travel_before_stop
+        if (abs(error) <= self.alignment_tolerance or remaining <= CONTINUOUS_HANDOFF
+                or (direction_sign * error <= CONTINUOUS_START
+                    and closing_rate < math.radians(8) and elapsed > 0.6)):
+            self.brake('straight')
+        elif elapsed > 12:
+            raise ValueError('Quay quá thời gian cho phép.')
+        else:
+            # Chỉ pha này quay liên tục. Các xung bù chạy sau khi phanh.
+            self.drive(self.turn_direction, PIVOT_PWM)
+
+    def telemetry_row(self, now, cross=None, turn_error=None, trimming=False, trim_gain_deg=None):
+        x, y, heading = self.pose
+        pwm_left, pwm_right, heading_hold = self.samples['pwm'][0]
+        imu_age = (None if self.imu_mqtt_received_at is None
+                   else max(0.0, now - self.imu_mqtt_received_at))
+        return (round(now - self.run_since, 3), self.segment, self.phase, x, y, math.degrees(heading),
+                math.degrees(self.target_heading) if self.target_heading is not None else '',
+                self.samples['imu'][0], *self.samples['encoder'][0],
+                pwm_left / 10, pwm_right / 10, int(heading_hold), cross,
+                math.degrees(turn_error) if turn_error is not None else None,
+                math.degrees(self.imu_rate), PIVOT_TRIM_PWM if trimming else None,
+                self.trim_pulse_ms if trimming else None, trim_gain_deg, imu_age)
+
+    def track(self, now):
+        if self.phase == 'arming':  # Chờ bridge xác nhận trước khi điều khiển.
+            if now - self.phase_since > 2.0:
+                raise ValueError('Pi chưa xác nhận AUTO. Kiểm tra bridge trên Pi đã bật quyền chạy AUTO.')
+            return
+        x, y, theta = self.pose
+        if (math.dist(self.pose[:2], self.previous_pose[:2]) > 0.23
+                or abs(wrap(theta - self.previous_pose[2])) > math.radians(30)):
+            raise ValueError('Vị trí hoặc góc TF thay đổi đột ngột.')
+        self.previous_pose = self.pose
+
+        cross = None
+        if self.phase == 'straight':
+            base_x, base_y = self.route[self.segment - 1]
+            dx, dy = x - base_x, y - base_y
+            ux, uy = self.axis
+            along = dx * ux + dy * uy  # Tiến độ dọc đoạn tính bằng mét.
+            cross = dx * uy - dy * ux
+            self.max_cross_track = max(self.max_cross_track, abs(cross))
+        turning = self.phase in ('turn', 'turn_trim')
+        braking = self.phase == 'braking'
+        stopped = braking and self.wait_still(now)
+        finishing_turn = braking and self.after_brake == 'straight'
+        turn_error = self.turn_error() if turning or (stopped and finishing_turn) else None
+        trimming = (self.phase == 'turn_trim'
+                    or (finishing_turn and self.trim_deadline is not None))
+        trim_gain_deg = None
+        if trimming and stopped:
+            trim_gain_deg = round(math.degrees(abs(self.trim_error) - abs(turn_error)), 2)
+        self.writer.writerow((*self.telemetry_row(now, cross, turn_error, trimming, trim_gain_deg),
+                              *(None,) * len(STOP_COLUMNS), self.replan_count, '', ''))
+        if braking:
+            if stopped:
+                self.finish_brake(now, turn_error, trim_gain_deg)
+            return
+        if turning:
+            self.track_turn(now, turn_error)
+            return
+
+        error = wrap(self.target_heading - theta)
+        elapsed = now - self.segment_started
+        if abs(cross) > MAX_CROSS_TRACK_M or abs(error) > HEADING_LIMIT:
+            raise ValueError(f'Lệch tuyến ở đoạn {self.segment} · Ngang {abs(cross):.3f} m, góc {math.degrees(error):+.1f}°.')
+        remaining = self.length - along
+        vx, vy = self.pose_velocity
+        speed = max(0.0, vx * ux + vy * uy)
+        braking_distance = max(BRAKE_LEAD_M, min(0.12, speed * (self.pose_age + FORWARD_COAST_S)))
+        if remaining <= braking_distance:
+            self.brake('next')
+        elif elapsed > max(8.0, self.length / 0.08 + 4.0):
+            raise ValueError('Đi thẳng quá thời gian cho phép.')
+        elif abs(error) >= HEADING_CORRECTION:
+            if (self.heading_corrections >= MAX_HEADING_CORRECTIONS
+                    or along - self.last_correction_along < MIN_PROGRESS_BETWEEN_CORRECTIONS_M):
+                raise ValueError('Xe lại lệch hướng sau khi căn. Đã dừng AUTO.')
+            self.heading_corrections += 1
+            self.last_correction_along = along
+            self.brake('recenter')
+            self.report(f'Đoạn {self.segment} · Lệch góc {math.degrees(error):+.1f}°. Đang phanh để căn lại.')
+        else:
+            pwm = FORWARD_APPROACH_PWM if remaining < 0.20 else FORWARD_PWM
+            self.drive(1, min(pwm, NARROW_PWM) if self.narrow else pwm)
+
+    def tick(self, *, allow_dock_reset=True):
+        started = monotonic()
+        previous_tick, self.last_tick_at = self.last_tick_at, started
+        try:
+            if self.token is not None and previous_tick is not None:
+                self.check_control_gap(started - previous_tick)
+            for _ in range(8):
+                self.ros_executor.spin_once(timeout_sec=0)
+            now = monotonic()
+            if now >= self.next_pose_poll:
+                self.next_pose_poll = now + POSE_POLL_S
+                # Gửi dock một lần sau khi DDS đã tìm thấy node định vị.
+                if (allow_dock_reset and self.dock_pending and self.grid is not None
+                        and self.initial_pose_pub.get_subscription_count()):
+                    self.dock_pending = False
+                    try:
+                        self.reset_location(*self.dock)
+                    except ValueError as exc:
+                        self.report(str(exc))
+                self.poll_pose()
+            self.poll_plan()
+            if now < self.next_update:
+                return
+            self.next_update = now + (0.03 if self.token is not None and self.phase == 'turn_trim' else 0.085)
+            if self.token is not None:
+                if self.recovery is not None:
+                    self.recover(now)
+                else:
+                    self.inputs()
+                    self.track(now)  # Chỉ điều khiển khi có phiên và đầu vào hợp lệ.
+        except ObstacleStop as exc:
+            try:
+                self.start_recovery(exc)
+            except (ValueError, OSError, csv.Error) as error:
+                self.abort(f'Không thể replan. Đã dừng AUTO. {error}')
+        except (ValueError, OSError, csv.Error) as exc:
+            self.abort(str(exc))
