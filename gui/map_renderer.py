@@ -7,7 +7,7 @@ from pathlib import Path
 from PyQt5.QtGui import QColor, QImage
 
 
-CONFIG = json.loads(Path(__file__).with_name('map_display_config.json').read_text(encoding='utf-8'))
+CONFIG = json.loads((Path(__file__).resolve().parents[1] / 'config/navigation' / 'map_display_config.json').read_text(encoding='utf-8'))
 COLORS = CONFIG['COLORS']
 
 

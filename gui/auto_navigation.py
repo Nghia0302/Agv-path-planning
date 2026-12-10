@@ -42,12 +42,12 @@ POSE_STALE_S = 1.0
 PREVIEW_TF_WAIT_S = 3.0
 POSE_POLL_S = 0.065
 SAMPLE_STALE_S = 0.8
-with Path(__file__).with_name('auto_heading_config.toml').open('rb') as config_file:
+with (WORKSPACE / 'config/navigation' / 'auto_heading_config.toml').open('rb') as config_file:
     HEADING_CONFIG = tomllib.load(config_file)
 
 HEADING_CORRECTION = math.radians(HEADING_CONFIG.get('HEADING_CORRECTION_DEG', 6.0))
 HEADING_LIMIT = math.radians(HEADING_CONFIG.get('HEADING_LIMIT_DEG', 10.0))
-with Path(__file__).with_name('auto_route_config.toml').open('rb') as config_file:
+with (WORKSPACE / 'config/navigation' / 'auto_route_config.toml').open('rb') as config_file:
     ROUTE_CONFIG = tomllib.load(config_file)
 ROUTE_MIN_CLEARANCE_M = ROUTE_CONFIG['ROUTE_MIN_CLEARANCE_M']
 MAX_REPLANS = ROUTE_CONFIG['MAX_REPLANS']
@@ -424,7 +424,7 @@ class AutoNavigation(Node):
     def __init__(self, send, report, draw_map, draw_pose, draw_route, draw_plan_error=None):
         # Dock dùng tọa độ hệ map. Chỉ bật gửi tự động khi xe thực sự khởi động ở dock.
         try:
-            config = json.loads(Path(__file__).with_name('localization_config.json').read_text(encoding='utf-8'))
+            config = json.loads((WORKSPACE / 'config/navigation' / 'localization_config.json').read_text(encoding='utf-8'))
             self.dock = tuple(float(config['dock'][key]) for key in ('x_m', 'y_m', 'yaw_deg'))
             self.initial_xy_sigma = float(config['initialpose_sigma_xy_m'])
             self.initial_yaw_sigma = math.radians(float(config['initialpose_sigma_yaw_deg']))

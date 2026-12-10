@@ -17,7 +17,7 @@ from scipy.ndimage import binary_dilation, label
 import yaml
 
 
-CONFIG = yaml.safe_load(Path(__file__).with_name('cleaning.yaml').read_text(encoding='utf-8'))
+CONFIG = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config' / 'cleaning.yaml').read_text(encoding='utf-8'))
 MAP_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 

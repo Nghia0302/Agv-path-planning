@@ -11,7 +11,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, label
 
 
-CONFIG = json.loads(Path(__file__).with_name('costmap_config.json').read_text(encoding='utf-8'))
+CONFIG = json.loads((Path(__file__).resolve().parents[1] / 'config/navigation' / 'costmap_config.json').read_text(encoding='utf-8'))
 DIRECTIONS = ((0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1))
 
 

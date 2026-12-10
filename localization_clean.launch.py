@@ -13,7 +13,7 @@ def start(context):
     yaml_file = Path(LaunchConfiguration('map').perform(context)).expanduser().resolve()
     if not yaml_file.is_file():
         raise RuntimeError(f'Không tìm thấy file map {yaml_file}.')
-    config = str(WORKSPACE / 'mapping/amcl.yaml')
+    config = str(WORKSPACE / 'config/amcl.yaml')
     nodes = ['map_server', 'amcl']
     return [
         Node(package='nav2_map_server', executable='map_server', name=nodes[0], output='screen',

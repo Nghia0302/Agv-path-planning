@@ -18,7 +18,7 @@ from scipy.spatial import cKDTree
 import yaml
 
 
-DEFAULT_CONFIG = Path(__file__).with_name('map_tools.toml')
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'map_tools.toml'
 VALUES = (0, 205, 254)
 CONNECTIVITY = np.ones((3, 3), dtype=bool)
 

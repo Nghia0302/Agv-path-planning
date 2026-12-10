@@ -11,6 +11,7 @@ from launch_ros.actions import SetRemap
 
 WORKSPACE = Path(__file__).resolve().parent
 MAPPING = WORKSPACE / 'mapping'
+CONFIG = WORKSPACE / 'config'
 
 
 def generate_launch_description():
@@ -19,12 +20,12 @@ def generate_launch_description():
         DeclareLaunchArgument('scan', default_value='/scan_live',
                               description='Topic scan thô; dùng scan:=/scan nếu chạy cùng thiết bị LiDAR'),
         ExecuteProcess(cmd=[sys.executable, str(MAPPING / 'scan_filter.py'), '--ros-args',
-                            '--params-file', str(MAPPING / 'scan_filter.yaml'), '-p',
+                            '--params-file', str(CONFIG / 'scan_filter.yaml'), '-p',
                             ['input_topic:=', LaunchConfiguration('scan')]], output='screen'),
         GroupAction([
             SetRemap(src='/map', dst='/map_raw'),
             IncludeLaunchDescription(PythonLaunchDescriptionSource(str(slam)), launch_arguments={
-                'slam_params_file': str(MAPPING / 'slam_filtered.yaml'),
+                'slam_params_file': str(CONFIG / 'slam_filtered.yaml'),
                 'use_sim_time': 'false',
             }.items()),
         ]),
