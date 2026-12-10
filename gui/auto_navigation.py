@@ -1,19 +1,14 @@
 """Orthogonal AUTO navigation owned by the Qt application."""
 
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from copy import copy
 import csv
 from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 from secrets import token_hex
 from threading import Event, Thread
 from time import monotonic, perf_counter
-import tomllib
 
-import numpy as np
-from scipy.ndimage import distance_transform_edt
 import rclpy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import OccupancyGrid, Path as RosPath
@@ -27,83 +22,61 @@ from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from costmap_planner import CONFIG, CostmapPlanner
-
-WORKSPACE = Path(__file__).resolve().parents[1]
-FOOTPRINT_PADDING_M = CONFIG['FOOTPRINT_PADDING_M']
-FRONT_M, REAR_M, LEFT_M, RIGHT_M = (
-    CONFIG[key] + FOOTPRINT_PADDING_M for key in ('FRONT_M', 'REAR_M', 'LEFT_M', 'RIGHT_M')
+from car_nav.planner.clearance import body_limits, footprint_cell_gap, point_body_gap, turn_samples, wrap
+from car_nav.planner.grid import AutoPlan, FootprintBlocked, MapGrid
+from car_nav.settings import (
+    ARRIVAL_M,
+    BRAKE_LEAD_M,
+    CONTINUOUS_COAST,
+    CONTINUOUS_HANDOFF,
+    CONTINUOUS_START,
+    FOOTPRINT_PADDING_M,
+    FORWARD_APPROACH_PWM,
+    FORWARD_COAST_S,
+    FORWARD_PWM,
+    FRONT_M,
+    HEADING_CONFIG,
+    HEADING_CORRECTION,
+    HEADING_LIMIT,
+    LEFT_M,
+    MAX_CROSS_TRACK_M,
+    MAX_HEADING_CORRECTIONS,
+    MAX_REPLANS,
+    MIN_PROGRESS_BETWEEN_CORRECTIONS_M,
+    NARROW_MARGIN_M,
+    NARROW_PWM,
+    NARROW_TURN_TOL,
+    PIVOT_PWM,
+    PIVOT_TRIM_PWM,
+    POSE_POLL_S,
+    POSE_STALE_S,
+    PREVIEW_TF_WAIT_S,
+    REAR_M,
+    REPLAN_COOLDOWN_S,
+    REPLAN_MIN_PROGRESS_M,
+    REPLAN_WAIT_S,
+    RIGHT_M,
+    ROUTE_CONFIG,
+    ROUTE_MIN_CLEARANCE_M,
+    SAMPLE_STALE_S,
+    START_DRIFT_M,
+    TURN_CLEARANCE_M,
+    TURN_MAP_TOL,
+    TURN_MAX_SAMPLE_AGE_S,
+    TURN_MAX_TRIMS,
+    TURN_SAFETY_LOOKAHEAD_S,
+    TURN_STEP_RAD,
+    TURN_TOL,
+    WORKSPACE,
 )
-TURN_CLEARANCE_M = math.hypot(max(FRONT_M, REAR_M), max(LEFT_M, RIGHT_M))
-MAX_CROSS_TRACK_M = 0.10
-ARRIVAL_M = 0.08
-BRAKE_LEAD_M = 0.04
-START_DRIFT_M = 0.04
-POSE_STALE_S = 1.0
-PREVIEW_TF_WAIT_S = 3.0
-POSE_POLL_S = 0.065
-SAMPLE_STALE_S = 0.8
-with (WORKSPACE / 'config/navigation' / 'auto_heading_config.toml').open('rb') as config_file:
-    HEADING_CONFIG = tomllib.load(config_file)
 
-HEADING_CORRECTION = math.radians(HEADING_CONFIG.get('HEADING_CORRECTION_DEG', 6.0))
-HEADING_LIMIT = math.radians(HEADING_CONFIG.get('HEADING_LIMIT_DEG', 10.0))
-with (WORKSPACE / 'config/navigation' / 'auto_route_config.toml').open('rb') as config_file:
-    ROUTE_CONFIG = tomllib.load(config_file)
-ROUTE_MIN_CLEARANCE_M = ROUTE_CONFIG['ROUTE_MIN_CLEARANCE_M']
-MAX_REPLANS = ROUTE_CONFIG['MAX_REPLANS']
-REPLAN_WAIT_S = ROUTE_CONFIG['REPLAN_WAIT_S']
-REPLAN_COOLDOWN_S = ROUTE_CONFIG['REPLAN_COOLDOWN_S']
-REPLAN_MIN_PROGRESS_M = ROUTE_CONFIG['REPLAN_MIN_PROGRESS_M']
 
-TURN_TOL = math.radians(HEADING_CONFIG['TURN_TOL_DEG'])
-NARROW_TURN_TOL = math.radians(HEADING_CONFIG['NARROW_TURN_TOL_DEG'])
-TURN_MAP_TOL = math.radians(10)
-TURN_MAX_TRIMS = HEADING_CONFIG['TURN_MAX_TRIMS']
-CONTINUOUS_START = math.radians(HEADING_CONFIG['CONTINUOUS_START_DEG'])
-CONTINUOUS_COAST = math.radians(HEADING_CONFIG['CONTINUOUS_COAST_DEG'])
-CONTINUOUS_HANDOFF = math.radians(HEADING_CONFIG['CONTINUOUS_HANDOFF_DEG'])
-TURN_SAFETY_LOOKAHEAD_S = 0.30  # Giữ dự báo khoảng xoay cho kiểm tra footprint/LiDAR.
-TURN_MAX_SAMPLE_AGE_S = 0.40
-PIVOT_TRIM_PWM = HEADING_CONFIG['PIVOT_TRIM_PWM']
-PIVOT_PWM = HEADING_CONFIG['PIVOT_PWM']
-MIN_PROGRESS_BETWEEN_CORRECTIONS_M = 0.15
-MAX_HEADING_CORRECTIONS = 4
-NARROW_MARGIN_M = 0.06
-NARROW_PWM = 18
-TURN_STEP_RAD = math.radians(2)
-FORWARD_PWM = 25
-FORWARD_APPROACH_PWM = 20
-FORWARD_COAST_S = 0.12
 MAP_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-
-if not (type(PIVOT_TRIM_PWM) is int and 10 <= PIVOT_TRIM_PWM <= 40
-        and type(PIVOT_PWM) is int and 10 <= PIVOT_PWM <= 40
-        and type(TURN_MAX_TRIMS) is int and TURN_MAX_TRIMS > 0
-        and 0 < HEADING_CONFIG['TRIM_MIN_MS'] <= HEADING_CONFIG['TRIM_MAX_MS'] <= 200
-        and 0 < HEADING_CONFIG['GAIN_DEG_PER_MS'] < math.inf
-        and 0 < NARROW_TURN_TOL <= TURN_TOL < HEADING_CORRECTION < HEADING_LIMIT < math.pi
-        and 0 < CONTINUOUS_COAST < CONTINUOUS_START
-        and 0 < CONTINUOUS_HANDOFF < CONTINUOUS_START):
-    raise ValueError('Thông số căn hướng nằm ngoài giới hạn trong auto_heading_config.toml.')
-
-if not (0 < ROUTE_MIN_CLEARANCE_M < math.inf
-        and type(MAX_REPLANS) is int and 0 <= MAX_REPLANS <= 3
-        and 0 < REPLAN_COOLDOWN_S <= REPLAN_WAIT_S <= 3.0
-        and 0.15 <= REPLAN_MIN_PROGRESS_M < math.inf):
-    raise ValueError('Thông số khoảng hở hoặc replan nằm ngoài giới hạn trong auto_route_config.toml.')
-
-
-def wrap(angle):
-    return math.atan2(math.sin(angle), math.cos(angle))
 
 
 def yaw(rotation):
     return math.atan2(2 * (rotation.w * rotation.z + rotation.x * rotation.y),
                       1 - 2 * (rotation.y ** 2 + rotation.z ** 2))
-
-
-def body_limits(extra=0.0):
-    return FRONT_M + extra, REAR_M + extra, LEFT_M + extra, RIGHT_M + extra
 
 
 class PoseDataDelayed(ValueError):
@@ -138,269 +111,6 @@ class ObstacleStop(ValueError):
         self.kind, self.laser_range = kind, laser_range
         self.rotation_offset, self.rotation_padding = rotation_offset, rotation_padding
         self.forward_distance = self.brake_estimate = self.forward_probe = self.rotation_lookahead = 0.0
-
-
-class FootprintBlocked(ValueError):
-    def __init__(self, point, reason):
-        self.blocking_point = point
-        description = f'ô {reason} ({point[0]:+.2f}, {point[1]:+.2f})' if point else reason
-        super().__init__(f'Thân xe đang chạm {description}. Kiểm tra map hoặc vị trí xe.')
-
-
-def turn_samples(delta):
-    count = max(1, math.ceil(abs(delta) / TURN_STEP_RAD))
-    step = delta / count
-    # Bound the motion of the furthest point between a sample and its nearest
-    # checked angle, so that rotating between samples is checked too.
-    padding = TURN_CLEARANCE_M * abs(step) / 2
-    return [i * step for i in range(count + 1)], padding
-
-
-def point_body_gap(point, bounds):
-    x, y = point
-    front, rear, left, right = bounds
-    return math.hypot(max(0.0, x - front, -rear - x), max(0.0, y - left, -right - y))
-
-
-def footprint_cell_gap(position, heading, bounds, cell, resolution):
-    """Khoảng cách Euclid từ cạnh footprint đến cạnh ô map; chạm/giao nhau cho 0 m."""
-    front, rear, left, right = bounds
-    c, s = math.cos(heading), math.sin(heading)
-    dx, dy = cell[0] - position[0], cell[1] - position[1]
-    half = resolution / 2
-    square = tuple((x, y) for x in (-half, half) for y in (-half, half))
-    body_from_cell = tuple((x*c - y*s - dx, x*s + y*c - dy)
-                           for x in (-rear, front) for y in (-right, left))
-    cell_in_body = tuple(((dx + x)*c + (dy + y)*s, -(dx + x)*s + (dy + y)*c)
-                         for x, y in square)
-    bx, by = zip(*body_from_cell)
-    cu, cv = zip(*cell_in_body)
-    if (min(bx) <= half and max(bx) >= -half and min(by) <= half and max(by) >= -half
-            and min(cu) <= front and max(cu) >= -rear and min(cv) <= left and max(cv) >= -right):
-        return 0.0
-    # Hai hình chữ nhật rời nhau: khoảng cách ngắn nhất là từ một đỉnh tới hình kia.
-    return min(*(point_body_gap(vertex, bounds) for vertex in cell_in_body),
-               *(point_body_gap(vertex, (half,)*4) for vertex in body_from_cell))
-
-
-@dataclass
-class AutoPlan:
-    points: list
-    clearances: tuple
-    searches: int
-    elapsed_ms: float
-
-
-class MapGrid(CostmapPlanner):
-    required_edge_clearance = 0.0  # Chỉ đổi trên bản sao dùng cho lượt A* nghiêm ngặt.
-
-    def __init__(self, message):
-        info = message.info
-        self.width, self.height, self.resolution = info.width, info.height, info.resolution
-        self.x, self.y = info.origin.position.x, info.origin.position.y  # Gốc lưới theo mét. hàng tăng theo +y.
-        q = info.origin.orientation
-        if (message.header.frame_id != 'map' or max(abs(q.x), abs(q.y), abs(q.z)) > 1e-6
-                or abs(abs(q.w) - 1) > 1e-6):
-            raise ValueError('Cần bản đồ /map có lưới cùng trục với frame map.')
-        data = message.data
-        if (not self.width or not self.height or not math.isfinite(self.resolution)
-                or self.resolution <= 0 or not all(map(math.isfinite, (self.x, self.y)))
-                or len(data) != self.width * self.height):
-            raise ValueError('/map không có lưới hợp lệ.')
-
-        super().__init__(np.asarray(data).reshape(self.height, self.width), self.resolution,
-                         (self.x, self.y))
-        # Kiểm tra thân xe khi thực thi. LiDAR live vẫn kiểm tra các điểm
-        # vật cản lẻ đã được lọc khỏi costmap SLAM.
-        self.blocked = self.obstacles | (self.unknown & (self.config['UNKNOWN_MODE'] == 'blocked'))
-        self.body_clearance = self.distance_to(self.blocked)
-        raw_obstacles = self.raw >= self.config['OCCUPIED_THRESHOLD']
-        self.raw_obstacle_distance = (distance_transform_edt(~raw_obstacles, sampling=self.resolution)
-                                      if raw_obstacles.any() else None)
-
-    def scan_residual(self, points, pose):
-        # Đo độ khớp với map gốc, độc lập với lớp lọc dùng cho A*.
-        if self.raw_obstacle_distance is None or len(points) < self.config['MIN_SCAN_MAP_POINTS']:
-            return None
-        x, y, angle = pose
-        cosine, sine = math.cos(angle), math.sin(angle)
-        errors = []
-        for px, py in points:
-            world = (x + cosine * px - sine * py, y + sine * px + cosine * py)
-            if self.contains(world):
-                errors.append(min(0.50, float(self.raw_obstacle_distance[self.cell(world)])))
-            else:
-                errors.append(0.50)
-        return sum(errors) / len(errors)
-
-    def clear_disk(self, point, radius):
-        if not self.contains(point):
-            return False
-        cell = self.cell(point)
-        return self.body_clearance[cell] > (
-            radius + math.dist(point, self.center(cell)) + self.resolution / math.sqrt(2))
-
-    def footprint_collision(self, point, heading, distance=0.0, extra=0.0):
-        """Ô đụng hình chữ nhật của xe, hoặc hình quét khi tiến theo heading."""
-        front, rear, left, right = body_limits(extra)
-        front += distance
-        if self.clear_disk(point, math.hypot(max(front, rear), max(left, right))):
-            return None
-        x, y = point
-        cosine, sine = math.cos(heading), math.sin(heading)
-        corners = [(x + u*cosine - v*sine, y + u*sine + v*cosine)
-                   for u in (-rear, front) for v in (-right, left)]
-        xs, ys = zip(*corners)
-        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
-        if not self.contains((xmin, ymin)) or not self.contains((xmax, ymax)):
-            return None, 'ngoài map'
-
-        # Cắt các ô theo hộp bao toàn cục, sau đó thử hai trục của thân xe.
-        step = self.resolution
-        r0 = max(0, math.ceil((ymin - self.y) / step) - 1)
-        c0 = max(0, math.ceil((xmin - self.x) / step) - 1)
-        r1, c1 = self.cell((xmax, ymax))
-        rows, cols = np.nonzero(self.blocked[r0:r1 + 1, c0:c1 + 1])
-        if not rows.size:
-            return None
-        rows += r0
-        cols += c0
-        dx = self.x + (cols + 0.5) * step - x
-        dy = self.y + (rows + 0.5) * step - y
-        u, v = dx*cosine + dy*sine, -dx*sine + dy*cosine
-        half = (abs(cosine) + abs(sine)) * step / 2
-        overlaps = (-rear-half <= u) & (u <= front+half) & (-right-half <= v) & (v <= left+half)
-        if not overlaps.any():
-            return None
-        candidates = np.flatnonzero(overlaps)
-        index = candidates[np.argmin(dx[candidates] ** 2 + dy[candidates] ** 2)]
-        cell = (rows[index], cols[index])
-        return self.center(cell), 'chưa quét' if self.unknown[cell] else 'vật cản'
-
-    def pose_clear(self, point, heading, extra=0.0):
-        return self.footprint_collision(point, heading, extra=extra) is None
-
-    def turn_ok(self, point, incoming, outgoing):
-        return self.rotation_clear(point, incoming, wrap(outgoing - incoming))
-
-    def rotation_clear(self, point, heading, delta):
-        return self.rotation_collision(point, heading, delta) is None
-
-    def rotation_collision(self, point, heading, delta):
-        if abs(delta) < 1e-9:
-            collision = self.footprint_collision(point, heading)
-            return (collision, 0.0, 0.0) if collision is not None else None
-        # Xa vật cản hơn bán kính quay thì cả vòng xoay đã nằm trong vùng trống.
-        if self.clear_disk(point, TURN_CLEARANCE_M):
-            return None
-        angles, margin = turn_samples(delta)
-        for offset in angles:
-            collision = self.footprint_collision(point, heading + offset, extra=margin)
-            if collision is not None:
-                return collision, offset, margin
-        return None
-
-    def moving_clear(self, point, heading, distance, extra=0.0):
-        return self.footprint_collision(point, heading, distance, extra) is None
-
-    def body_segment_clear(self, a, b, extra=0.0):
-        heading = math.atan2(b[1] - a[1], b[0] - a[0])
-        return self.moving_clear(a, heading, math.dist(a, b), extra)
-
-    def segment_clearance(self, a, b, *, cap=math.inf):
-        """Khoảng cách từ hình quét khi tiến thẳng đến ô chặn gần nhất hoặc biên map."""
-        heading = math.atan2(b[1] - a[1], b[0] - a[0])
-        front, rear, left, right = body_limits()
-        front += math.dist(a, b)
-        bounds = (front, rear, left, right)
-        c, s = math.cos(heading), math.sin(heading)
-        xs = [a[0] + u*c - v*s for u in (-rear, front) for v in (-right, left)]
-        ys = [a[1] + u*s + v*c for u in (-rear, front) for v in (-right, left)]
-        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
-        step = self.resolution
-        gap = max(0.0, min(cap, xmin-self.x, ymin-self.y,
-                           self.x+self.width*step-xmax, self.y+self.height*step-ymax))
-        if not gap:
-            return 0.0
-        # Chỉ các ô có cạnh trong hộp này mới có thể làm giảm khoảng hở.
-        r0 = max(0, math.floor((ymin-gap-self.y)/step))
-        c0 = max(0, math.floor((xmin-gap-self.x)/step))
-        r1 = min(self.height, math.floor((ymax+gap-self.y)/step) + 1)
-        c1 = min(self.width, math.floor((xmax+gap-self.x)/step) + 1)
-        rows, cols = np.nonzero(self.blocked[r0:r1, c0:c1])
-        for row, col in zip(rows, cols):
-            gap = min(gap, footprint_cell_gap(a, heading, bounds, self.center((row+r0, col+c0)), step))
-            if not gap or gap < cap < math.inf:
-                break
-        return gap
-
-    def route_clearances(self, route):
-        return tuple(self.segment_clearance(a, b) for a, b in zip(route, route[1:]))
-
-    def has_route_clearance(self, route):
-        return all(self.segment_clearance(a, b, cap=ROUTE_MIN_CLEARANCE_M) >= ROUTE_MIN_CLEARANCE_M
-                   for a, b in zip(route, route[1:]))
-
-    def edge_clear(self, a, b):
-        return (super().edge_clear(a, b) and self.body_segment_clear(a, b)
-                and (not self.required_edge_clearance or self.segment_clearance(
-                    a, b, cap=self.required_edge_clearance) >= self.required_edge_clearance))
-
-    def plan_auto(self, start, goal, heading, *, cancelled=None):
-        started = perf_counter()
-        # Worker dùng bản sao để A* không đổi costmap của GUI hoặc kiểm tra đang chạy.
-        planner = copy(self)
-        route = planner.route(start, goal, heading, cancelled=cancelled)
-        gaps = planner.route_clearances(route)
-        searches = 1
-        if min(gaps, default=math.inf) < ROUTE_MIN_CLEARANCE_M:
-            # Cạnh có hình quét tiến sát ô chặn thành cạnh cấm theo đúng hướng của xe.
-            # A* duyệt tất cả cạnh còn lại trong một lượt, shortcut dùng cùng điều kiện.
-            planner.required_edge_clearance = ROUTE_MIN_CLEARANCE_M
-            searches += 1
-            try:
-                route = planner.route(start, goal, heading, cancelled=cancelled)
-            except ValueError as exc:
-                raise ValueError(f'Không có tuyến đủ hở {ROUTE_MIN_CLEARANCE_M*100:g} cm.') from exc
-            gaps = planner.route_clearances(route)
-            if min(gaps, default=math.inf) < ROUTE_MIN_CLEARANCE_M:
-                raise ValueError(f'Không có tuyến đủ hở {ROUTE_MIN_CLEARANCE_M*100:g} cm.')
-        return AutoPlan(route, gaps, searches, (perf_counter()-started)*1000)
-
-    def route(self, start, goal, heading=None, *, cancelled=None):
-        begin = perf_counter()
-        self.last_plan = {'length_m': None, 'snapped_from': None}
-        try:
-            if not all(map(math.isfinite, (*start, *goal))) or not self.contains(goal):
-                raise ValueError('Tọa độ đích không hợp lệ hoặc nằm ngoài map.')
-            direction = math.atan2(goal[1] - start[1], goal[0] - start[0])
-            if heading is None:
-                heading = direction
-            blocked = self.footprint_collision(start, heading)
-            if blocked is not None:
-                raise FootprintBlocked(*blocked)
-            if not self.walkable(*self.cell(start)):
-                raise ValueError('Tâm xe đang trong vùng đệm costmap. Kiểm tra lại vị trí.')
-            if not self.walkable(*self.cell(goal)):
-                raise ValueError('Đích nằm trên ô chưa quét, vật cản hoặc vùng đệm.')
-            if math.dist(start, goal) < BRAKE_LEAD_M:
-                route = [goal]
-            elif self.cell(start) == self.cell(goal):
-                route = [start, goal]
-            else:
-                cells = self.search(self.cell(start), self.cell(goal), heading, endpoints=(start, goal),
-                                    cancelled=cancelled)
-                points = [start, *(self.center(cell) for cell in cells[1:-1]), goal]
-                route = self.shortcut(points, heading, cancelled=cancelled)
-            if not self.path_clear(route, heading):
-                raise ValueError('Không tìm được tuyến đủ khoảng hở cho thân xe và góc xoay.')
-            if any(math.dist(a, b) < BRAKE_LEAD_M for a, b in zip(route, route[1:])):
-                raise ValueError('Tuyến có đoạn ngắn hơn khoảng phanh. Chọn điểm đích xa hơn.')
-            self.last_plan['length_m'] = sum(math.dist(a, b) for a, b in zip(route, route[1:]))
-            return route
-        finally:
-            self.last_plan['elapsed_ms'] = (perf_counter() - begin) * 1000
-
 
 
 @dataclass
