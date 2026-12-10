@@ -9,7 +9,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
-WORKSPACE = Path(__file__).resolve().parent
+WORKSPACE = Path(__file__).resolve().parents[1]
 
 
 def generate_launch_description():
@@ -33,7 +33,7 @@ def generate_launch_description():
             )),
         ),
         IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(WORKSPACE / 'localization_clean.launch.py')),
+            PythonLaunchDescriptionSource(str(Path(__file__).with_name('localization_clean.launch.py'))),
             launch_arguments={'map': LaunchConfiguration('map'), 'scan': '/scan_live'}.items(),
         ),
     ])
