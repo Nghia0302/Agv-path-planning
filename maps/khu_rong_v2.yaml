@@ -1,0 +1,10 @@
+free_thresh: 0.196
+image: khu_rong_v2.pgm
+mode: trinary
+negate: 0
+occupied_thresh: 0.65
+origin:
+- -4.8685183296767365
+- -4.999333670122091
+- 0.0
+resolution: 0.05000000074505806

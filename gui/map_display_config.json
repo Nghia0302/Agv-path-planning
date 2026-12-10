@@ -1,0 +1,29 @@
+{
+    "MIN_BLOB_CELLS": 4,
+    "CLOSING_RADIUS_CELLS": 1,
+    "MEDIAN_SIZE_CELLS": 3,
+    "CLEAN_FREE_FRINGE": true,
+    "COST_ALPHA": 0.35,
+    "GRID_ALPHA": 0.25,
+    "GRID_SPACING_PX": 50,
+    "SSH_POSE_REDRAW_MS": 200,
+    "ROUTE_WIDTH_PX": 4,
+    "TRAIL_WIDTH_PX": 2,
+    "TRAIL_ALPHA": 0.70,
+    "COLORS": {
+        "BACKGROUND": "#161616",
+        "FREE": "#dbe1e3",
+        "OCCUPIED": "#25292d",
+        "UNKNOWN": "#535961",
+        "COST_LOW": "#ffed9b",
+        "COST_HIGH": "#f48a2a",
+        "GRID": "#858e98",
+        "GRID_LABEL": "#c8cdd2",
+        "ROUTE": "#00d9f5",
+        "TRAIL": "#207080",
+        "TARGET": "#fb7185",
+        "ROBOT": "#303941",
+        "ROBOT_OUTLINE": "#f2f5f6",
+        "ROBOT_HEADING": "#00d9f5"
+    }
+}

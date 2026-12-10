@@ -1,0 +1,21 @@
+# Căn hướng AUTO. Độ tính theo yaw, PWM theo phần trăm, thời gian xung theo ms.
+# Calib 22% / 150 ms trên gạch bóng, đủ 6/6 xung quay. Gain mặc định lấy 3 độ / 150 ms.
+PIVOT_TRIM_PWM = 22
+GAIN_DEG_PER_MS = 0.020
+TRIM_MIN_MS = 80
+TRIM_MAX_MS = 200
+TURN_MAX_TRIMS = 8
+TRIM_MIN_GAIN_DEG = 0.5  # Giảm sai số MPU giữa hai lần xe đứng yên.
+TRIM_NO_GAIN_LIMIT = 3  # Số xung liên tiếp dưới mức cải thiện tối thiểu.
+TURN_TOL_DEG = 5.0
+NARROW_TURN_TOL_DEG = 3.5
+
+# Chạy thẳng, độ. Bản chỉ đo giữ 6.0; đề xuất thử 7.5 ở khu vực rộng, giữ mốc dừng 10.0.
+HEADING_CORRECTION_DEG = 6.0
+HEADING_LIMIT_DEG = 10.0
+
+PIVOT_PWM = 25  # PWM quay liên tục đang dùng.
+CONTINUOUS_START_DEG = 35.0  # Chỉ quay liên tục khi sai số ban đầu lớn hơn mốc này.
+# Chênh yaw từ mẫu đầu 0% đến khi đứng yên: 6.70 độ ở 22%, 9.64 độ ở 25%.
+CONTINUOUS_COAST_DEG = 9.64
+CONTINUOUS_HANDOFF_DEG = 12.0  # Sai số dự kiến còn lại để chuyển sang các xung bù.

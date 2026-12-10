@@ -1,0 +1,8 @@
+# Khoảng hở tuyến và replan AUTO.
+# Hở tối thiểu từ hình quét footprint khi đi một đoạn đến ô chặn, mét.
+ROUTE_MIN_CLEARANCE_M = 0.10
+
+MAX_REPLANS = 3              # Lượt tính lại tối đa cho một đích trong phiên AUTO.
+REPLAN_WAIT_S = 3.0           # Giây chờ LiDAR thấy vùng dự báo trống, tính từ lúc xác nhận đã đứng yên.
+REPLAN_COOLDOWN_S = 0.75      # Giây tối thiểu đứng yên trước mỗi lượt replan.
+REPLAN_MIN_PROGRESS_M = 0.15  # Mét dịch chuyển trên map và odom giữa hai lượt replan.

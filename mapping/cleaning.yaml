@@ -1,0 +1,4 @@
+# Xóa cụm cô lập 1–3 ô bên trong vùng đã quét.
+MIN_ISOLATED_CELLS: 4
+OCCUPIED_THRESHOLD: 65
+FREE_THRESHOLD: 25

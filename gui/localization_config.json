@@ -1,0 +1,11 @@
+{
+    "auto_initialpose_on_start": false,
+    "dock": {
+        "x_m": 0.0,
+        "y_m": 0.0,
+        "yaw_deg": 0.0
+    },
+    "initialpose_sigma_xy_m": 0.20,
+    "initialpose_sigma_yaw_deg": 15.0,
+    "max_auto_tick_gap_s": 0.50
+}

@@ -1,0 +1,24 @@
+# Thông số kiểm tra bản đồ và đề xuất bản vá. Độ dài tính theo mét.
+[check]
+scans = 30                  # Số scan hợp lệ ở mỗi vị trí đứng yên.
+timeout_s = 20.0             # Giây chờ /map, scan và TF đúng timestamp.
+tf_wait_s = 1.0              # Giây giữ scan chờ TF.
+max_stationary_xy_m = 0.02   # Mét, dịch chuyển tối đa khi thu ở một vị trí.
+max_stationary_yaw_deg = 2.0 # Độ, xoay tối đa khi thu ở một vị trí.
+match_m = 0.05               # Mét, khoảng cách từ scan tới ô vật cản để tô xanh.
+ghost_no_hit_m = 0.15        # Mét, bán kính loại ứng viên ghost nếu vẫn có điểm đo gần.
+missing_wall_m = 0.10        # Mét, điểm đo xa ô vật cản hơn mức này được tô vàng.
+ray_end_margin_m = 0.05      # Mét, chỉ đếm phần tia kết thúc trước điểm phản hồi một khoảng này.
+ray_in_cell_m = 0.01         # Mét, đoạn tia tối thiểu nằm trong ô để tính là xuyên qua.
+ghost_min_scans = 3          # Số scan riêng biệt xuyên ô để tô đỏ.
+zoom = 4                    # Hệ số phóng ảnh, dùng nearest-neighbor.
+report_clusters = 5         # Số cụm lớn nhất mỗi loại được in.
+
+[learn]
+min_positions = 2            # Số vị trí độc lập phải xác nhận một ô.
+min_separation_m = 0.30       # Mét giữa các vị trí thu scan được dùng để đề xuất.
+yellow_min_scans = 3         # Số scan phải thấy điểm vàng trong cùng ô tại từng vị trí.
+min_wall_cells = 3           # Số ô tối thiểu của cụm được thử khớp đoạn tường.
+max_line_residual_m = 0.06   # Mét, sai lệch vuông góc lớn nhất khi khớp thẳng.
+wall_thickness_cells = 1     # Độ dày của đường tường đề xuất, tính theo ô.
+max_fill_gap_cells = 1       # Khoảng cách tối đa tới bằng chứng vàng khi vẽ đường đề xuất, theo ô.

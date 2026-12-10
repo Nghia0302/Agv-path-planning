@@ -1,0 +1,20 @@
+{
+    "R_INSCRIBED": 0.1,
+    "R_CIRCUMSCRIBED": 0.22,
+    "SAFETY_MARGIN": 0.03,
+    "COST_K": 3,
+    "COST_ALPHA": 12,
+    "MIN_OBSTACLE_CELLS": 3,
+    "OCCUPIED_THRESHOLD": 50,
+    "UNKNOWN_MODE": "blocked",
+    "UNKNOWN_COST": 30,
+    "START_SNAP_MAX_M": 0.35,
+    "TURN_THRESHOLD_DEG": 35,
+    "FRONT_M": 0.14,
+    "REAR_M": 0.28,
+    "LEFT_M": 0.165,
+    "RIGHT_M": 0.165,
+    "FOOTPRINT_PADDING_M": 0.02,
+    "MAX_SCAN_MAP_RESIDUAL_M": 0.25,
+    "MIN_SCAN_MAP_POINTS": 20
+}

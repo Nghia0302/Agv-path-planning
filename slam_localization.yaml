@@ -1,0 +1,40 @@
+slam_toolbox:
+  ros__parameters:
+    use_sim_time: false
+    use_lifecycle_manager: false
+    solver_plugin: solver_plugins::CeresSolver
+    mode: localization
+    map_frame: map
+    odom_frame: odom
+    base_frame: base_link
+    scan_topic: /scan_live
+    use_map_saver: false
+    enable_interactive_mode: false
+    stack_size_to_use: 40000000
+
+    # Xe 0.20 x 0.40 m. Scan matching dùng TF base_link → laser đã đo.
+    # Đây là ước lượng ban đầu để tải graph (m, m, rad). Nếu bê xe,
+    # nhập vị trí gần đúng hiện tại qua /initialpose.
+    map_start_pose: [0.0, 0.0, 0.0]
+    resolution: 0.05
+    map_update_interval: 2.0
+    transform_publish_period: 0.05
+    transform_timeout: 0.35
+    restamp_tf: false
+    scan_queue_size: 3
+    throttle_scans: 1
+    minimum_time_interval: 0.18
+    # Cho phép xử lý scan ngay cả khi encoder không đổi.
+    minimum_travel_distance: 0.0
+    minimum_travel_heading: 0.0
+    min_laser_range: 0.0
+    max_laser_range: 16.0
+    use_scan_matching: true
+    scan_buffer_size: 3
+    scan_buffer_maximum_scan_distance: 10.0
+    correlation_search_space_dimension: 0.5
+    correlation_search_space_resolution: 0.01
+    correlation_search_space_smear_deviation: 0.1
+    do_loop_closing: false
+    min_pass_through: 2
+    occupancy_threshold: 0.1
