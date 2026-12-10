@@ -9,10 +9,12 @@ if _workspace not in sys.path:
     sys.path.insert(1, _workspace)
 
 from car_nav.localization import PoseDataDelayed, yaw
-from car_nav.node import MAP_QOS, REPLAN_COLUMNS, STOP_COLUMNS, TELEMETRY_COLUMNS, AutoNavigation, Recovery
+from car_nav.csv_log import REPLAN_COLUMNS, STOP_COLUMNS, TELEMETRY_COLUMNS
+from car_nav.node import MAP_QOS, AutoNavigation
 from car_nav.planner.clearance import body_limits, footprint_cell_gap, point_body_gap, turn_samples, wrap
 from car_nav.planner.costmap import CONFIG, CostmapPlanner
 from car_nav.planner.grid import AutoPlan, FootprintBlocked, MapGrid
+from car_nav.recovery import Recovery
 from car_nav.route_preview import PendingPlan
 from car_nav.safety import ObstacleStop
 from car_nav.settings import (
